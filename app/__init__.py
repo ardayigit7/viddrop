@@ -1,0 +1,1 @@
+"""VidDrop application package."""
