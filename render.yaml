@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: viddrop
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: ACCESS_KEY
+        generateValue: true
+      - key: MAX_CONCURRENT_JOBS
+        value: "1"
+      - key: AUTO_UPDATE_HOURS
+        value: "24"
+      - key: YTDLP_COOKIES_B64
+        sync: false
