@@ -1,11 +1,18 @@
-"""Core yt-dlp + ffmpeg download & iOS compatibility engine for VidDrop."""
+"""High-speed yt-dlp + ffmpeg download & iOS compatibility engine for VidDrop.
+
+Performance optimizations for low-CPU free cloud tiers (e.g. Render 0.1 CPU):
+- Warm in-process yt_dlp.YoutubeDL execution (eliminates 6-10s Python import per call).
+- Direct CDN 303 redirect or zero-disk HTTP streaming for ready H.264/AAC progressive MP4s.
+- Parallel fragment downloading (`concurrent_fragment_downloads=6`) for HLS/DASH streams.
+- H.264/AAC format sorting to avoid slow CPU re-encoding on mobile videos.
+- Skips redundant ffmpeg codec probing when yt-dlp metadata already guarantees iOS H.264+AAC MP4.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import ipaddress
 import json
-import os
 import re
 import shutil
 import socket
@@ -27,6 +34,7 @@ from app.config import (
     find_js_runtime,
     get_active_cookies_path,
 )
+from app.updater import was_upgraded_at_runtime
 
 URL_REGEX = re.compile(r"https?://[^\s<>\"'\]\)]+", re.IGNORECASE)
 
@@ -51,6 +59,13 @@ PLATFORM_LABELS = {
 }
 
 STANDARD_HEIGHTS = [2160, 1440, 1080, 720, 480, 360]
+
+# CDN host suffixes known to serve direct progressive MP4 over plain GET without cookies/referer
+DIRECT_REDIRECT_CDN_HOSTS = (
+    "video.twimg.com",
+    "pbs.twimg.com",
+    "v.redd.it",
+)
 
 
 @dataclass
@@ -95,13 +110,51 @@ class DownloadJob:
         }
 
 
+@dataclass
+class FastStreamResult:
+    """Resolved direct progressive MP4 stream for zero-disk Shortcut delivery."""
+
+    stream_url: str
+    headers: dict[str, str]
+    filename: str
+    platform: str
+    content_type: str = "video/mp4"
+    can_redirect: bool = False
+
+
+class _QuietYtdlpLogger:
+    def __init__(self) -> None:
+        self.errors: list[str] = []
+
+    def debug(self, msg: str) -> None:
+        pass
+
+    def warning(self, msg: str) -> None:
+        pass
+
+    def error(self, msg: str) -> None:
+        self.errors.append(str(msg))
+
+
 JOBS: dict[str, DownloadJob] = {}
 _DOWNLOAD_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 
 
-def extract_url(raw_input: str) -> str:
-    """Extract the first http(s) URL from pasted/shared text."""
-    text = (raw_input or "").strip()
+def warmup_ytdlp() -> None:
+    """Pre-import yt_dlp at startup so the first user request has zero import lag."""
+    try:
+        import yt_dlp  # type: ignore  # noqa: F401
+    except Exception:
+        pass
+
+
+def extract_url(raw_input: Any) -> str:
+    """Extract the first http(s) URL from pasted/shared text, list, or dict."""
+    if isinstance(raw_input, list):
+        raw_input = " ".join(str(x) for x in raw_input)
+    elif isinstance(raw_input, dict):
+        raw_input = str(raw_input.get("url") or raw_input.get("text") or "")
+    text = str(raw_input or "").strip()
     match = URL_REGEX.search(text)
     if not match:
         raise ValueError("Geçerli bir video bağlantısı (https://...) bulunamadı.")
@@ -134,7 +187,6 @@ def validate_public_url(url: str) -> None:
     except ValueError as exc:
         if "güvenlik nedeniyle" in str(exc):
             raise
-        # Hostname, not literal IP; verify resolved IPs aren't private
         try:
             infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
             for info in infos[:4]:
@@ -147,8 +199,12 @@ def validate_public_url(url: str) -> None:
                 ):
                     raise ValueError("Hedef adres yerel ağa çözümleniyor, engellendi.")
         except socket.gaierror:
-            # Let yt-dlp handle transient DNS errors or offline environments clearly
             pass
+
+
+def _is_youtube_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host == "youtu.be" or host.endswith(".youtube.com") or host == "youtube.com"
 
 
 def format_bytes(size: int | float | None) -> str:
@@ -197,11 +253,7 @@ def ascii_fallback_filename(filename: str) -> str:
 
 
 def get_ffmpeg_dir_for_ytdlp() -> tuple[str | None, str | None]:
-    """Return (ffmpeg_location_dir, ffmpeg_binary_path).
-
-    Creates a clean `ffmpeg` symlink if the resolved binary has a non-standard name
-    (such as imageio-ffmpeg's `ffmpeg-macos-aarch64-v7.1`), so yt-dlp always finds it.
-    """
+    """Return (ffmpeg_location_dir, ffmpeg_binary_path)."""
     ffmpeg_bin = find_ffmpeg_path()
     if not ffmpeg_bin:
         return None, None
@@ -225,8 +277,44 @@ def get_ffmpeg_dir_for_ytdlp() -> tuple[str | None, str | None]:
         return str(bin_path), str(bin_path)
 
 
-def build_base_ytdlp_cmd() -> list[str]:
-    """Construct base yt-dlp command with 2026 JS runtime, ffmpeg, and cookies."""
+def _build_inprocess_ydl_opts(url: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build fast in-process yt_dlp.YoutubeDL option dict."""
+    logger = _QuietYtdlpLogger()
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "nocolor": True,
+        "geo_bypass": True,
+        "socket_timeout": 20,
+        "retries": 3,
+        "fragment_retries": 4,
+        "concurrent_fragment_downloads": 6,
+        "nopart": True,
+        "logger": logger,
+        "_viddrop_logger": logger,
+    }
+
+    ffmpeg_loc, _ = get_ffmpeg_dir_for_ytdlp()
+    if ffmpeg_loc:
+        opts["ffmpeg_location"] = ffmpeg_loc
+
+    # Only wire JS runtime for YouTube (avoids overhead on X/Instagram/TikTok)
+    if _is_youtube_url(url):
+        js_name, js_path = find_js_runtime()
+        if js_name and js_path:
+            opts["js_runtimes"] = {js_name: {"path": js_path}}
+
+    cookies_path, _ = get_active_cookies_path()
+    if cookies_path:
+        opts["cookiefile"] = str(cookies_path)
+
+    if extra:
+        opts.update(extra)
+    return opts
+
+
+def build_base_ytdlp_cmd(url: str = "") -> list[str]:
+    """Construct subprocess yt-dlp command (used only if yt-dlp was upgraded at runtime)."""
     cmd = [
         sys.executable,
         "-m",
@@ -234,16 +322,18 @@ def build_base_ytdlp_cmd() -> list[str]:
         "--no-color",
         "--no-warnings",
         "--geo-bypass",
+        "--concurrent-fragments",
+        "6",
     ]
 
     ffmpeg_loc, _ = get_ffmpeg_dir_for_ytdlp()
     if ffmpeg_loc:
         cmd.extend(["--ffmpeg-location", ffmpeg_loc])
 
-    js_name, js_path = find_js_runtime()
-    if js_name and js_path:
-        cmd.extend(["--js-runtimes", f"{js_name}:{js_path}"])
-        cmd.extend(["--remote-components", "ejs:github"])
+    if not url or _is_youtube_url(url):
+        js_name, js_path = find_js_runtime()
+        if js_name and js_path:
+            cmd.extend(["--js-runtimes", f"{js_name}:{js_path}"])
 
     cookies_path, _ = get_active_cookies_path()
     if cookies_path:
@@ -283,17 +373,12 @@ def _build_quality_options(info: dict[str, Any]) -> list[dict[str, Any]]:
                 best_audio_size = est
 
     height_best_size: dict[int, int] = {}
-    max_height = 0
     for f in formats:
         h = f.get("height")
         vcodec = f.get("vcodec")
         if not h or vcodec == "none":
             continue
         h = int(h)
-        if h > max_height:
-            max_height = h
-
-        # Snap close heights (e.g. 1088 -> 1080, 1920 vertical -> 1080)
         w = int(f.get("width") or 0)
         effective_h = min(h, w) if (w and h > w) else h
         bucket = None
@@ -322,7 +407,11 @@ def _build_quality_options(info: dict[str, Any]) -> list[dict[str, Any]]:
 
     for std in STANDARD_HEIGHTS:
         if std in height_best_size:
-            badge = "4K" if std == 2160 else ("2K" if std == 1440 else ("Full HD" if std == 1080 else ("HD" if std == 720 else "")))
+            badge = (
+                "4K"
+                if std == 2160
+                else ("2K" if std == 1440 else ("Full HD" if std == 1080 else ("HD" if std == 720 else "")))
+            )
             options.append(
                 {
                     "id": str(std),
@@ -362,17 +451,33 @@ def _humanize_ytdlp_error(stderr_text: str) -> str:
     return raw.replace("ERROR:", "").strip()
 
 
-async def inspect_url(raw_url: str) -> dict[str, Any]:
-    """Fetch video metadata and available qualities without downloading."""
-    url = extract_url(raw_url)
-    cmd = build_base_ytdlp_cmd() + [
+async def _extract_info_raw(url: str) -> dict[str, Any]:
+    """Extract yt-dlp metadata fast (warm in-process, subprocess only after live pip upgrade)."""
+    if not was_upgraded_at_runtime():
+        def _run() -> dict[str, Any]:
+            import yt_dlp  # type: ignore
+
+            opts = _build_inprocess_ydl_opts(url, {"noplaylist": True})
+            logger: _QuietYtdlpLogger = opts.pop("_viddrop_logger")
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    data = ydl.extract_info(url, download=False)
+                    if not isinstance(data, dict):
+                        raise RuntimeError("Video bilgisi boş döndü.")
+                    return data
+            except Exception as exc:
+                err_text = "\n".join(logger.errors) or str(exc)
+                raise RuntimeError(_humanize_ytdlp_error(err_text)) from exc
+
+        return await asyncio.wait_for(asyncio.to_thread(_run), timeout=40)
+
+    cmd = build_base_ytdlp_cmd(url) + [
         "--dump-single-json",
         "--no-playlist",
         "--socket-timeout",
         "20",
         url,
     ]
-
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -385,16 +490,19 @@ async def inspect_url(raw_url: str) -> dict[str, Any]:
         raise RuntimeError("Bağlantı incelenirken zaman aşımına uğradı. Lütfen tekrar dene.")
 
     if proc.returncode != 0:
-        err_msg = _humanize_ytdlp_error(stderr.decode("utf-8", errors="replace"))
-        raise RuntimeError(err_msg)
+        raise RuntimeError(_humanize_ytdlp_error(stderr.decode("utf-8", errors="replace")))
 
     raw_json = stdout.decode("utf-8", errors="replace").strip()
     if not raw_json:
         raise RuntimeError("Video bilgisi boş döndü.")
+    return json.loads(raw_json)
 
-    data = json.loads(raw_json)
 
-    # Handle multi-video carousels (e.g. Instagram multi-slide or X multi-clip)
+async def inspect_url(raw_url: str) -> dict[str, Any]:
+    """Fetch video metadata and available qualities without downloading."""
+    url = extract_url(raw_url)
+    data = await _extract_info_raw(url)
+
     items: list[dict[str, Any]] = []
     primary = data
     if data.get("_type") == "playlist" and data.get("entries"):
@@ -444,12 +552,142 @@ async def inspect_url(raw_url: str) -> dict[str, Any]:
     }
 
 
+def _is_ios_progressive_mp4(fmt: dict[str, Any], max_height: int | None = None) -> bool:
+    """Return True if a format is a single direct progressive iOS-playable MP4."""
+    url = fmt.get("url") or ""
+    if not url.startswith(("http://", "https://")):
+        return False
+    proto = (fmt.get("protocol") or "").lower()
+    if proto not in ("https", "http", ""):
+        return False
+    if ".m3u8" in url.lower() or "manifest" in proto or "dash" in proto:
+        return False
+    if (fmt.get("ext") or "").lower() != "mp4":
+        return False
+
+    vcodec = (fmt.get("vcodec") or "").lower()
+    acodec = (fmt.get("acodec") or "").lower()
+    if vcodec == "none" or acodec == "none":
+        return False
+    # Reject codecs iPhone Photos cannot play natively
+    if any(bad in vcodec for bad in ("vp9", "vp09", "av01", "av1", "vp8")):
+        return False
+    if any(bad in acodec for bad in ("opus", "vorbis", "flac")):
+        return False
+
+    # Avoid watermarked TikTok variants if yt-dlp flagged them
+    fmt_note = f"{fmt.get('format_id', '')} {fmt.get('format_note', '')}".lower()
+    if "watermark" in fmt_note and "no" not in fmt_note:
+        return False
+
+    if max_height:
+        h = int(fmt.get("height") or 0)
+        w = int(fmt.get("width") or 0)
+        short_side = min(h, w) if (h and w) else h
+        if short_side and short_side > max_height + 80:
+            return False
+
+    return True
+
+
+async def resolve_fast_shortcut_stream(
+    raw_url: str,
+    quality: str = "1080",
+    mode: str = "video",
+) -> FastStreamResult | None:
+    """Try to resolve a single direct progressive H.264/AAC MP4 for instant streaming/redirect.
+
+    Avoids disk I/O and ffmpeg completely for X, TikTok, Instagram progressive MP4s, etc.
+    Returns None when separate video+audio merging (e.g. YouTube 1080p DASH) is needed.
+    """
+    if mode != "video":
+        return None
+
+    url = extract_url(raw_url)
+    # YouTube >360p almost always uses separate video+audio DASH streams; let yt-dlp merge directly
+    if _is_youtube_url(url) and quality not in ("360",):
+        return None
+
+    try:
+        data = await _extract_info_raw(url)
+    except Exception:
+        return None
+
+    primary = data
+    if data.get("_type") == "playlist" and data.get("entries"):
+        entries = [e for e in data["entries"] if isinstance(e, dict)]
+        if entries:
+            primary = entries[0]
+
+    max_h = int(quality) if quality.isdigit() else None
+    formats = primary.get("formats") or []
+    candidates = [f for f in formats if _is_ios_progressive_mp4(f, max_height=max_h)]
+
+    # If height filter eliminated everything, retry without height cap
+    if not candidates and max_h:
+        candidates = [f for f in formats if _is_ios_progressive_mp4(f, max_height=None)]
+
+    # Also check top-level direct URL if no formats array
+    if not candidates and _is_ios_progressive_mp4(primary, max_height=max_h):
+        candidates = [primary]
+
+    if not candidates:
+        return None
+
+    # Prefer highest quality H.264/AAC progressive MP4 (prefer avc1 > unspecified > hevc, then height, then tbr)
+    def _rank(f: dict[str, Any]) -> tuple[int, int, float]:
+        vc = (f.get("vcodec") or "").lower()
+        codec_score = 3 if vc.startswith(("avc", "h264")) else (2 if vc in ("", "unknown") else 1)
+        h = int(f.get("height") or 0)
+        w = int(f.get("width") or 0)
+        res = min(h, w) if (h and w) else h
+        tbr = float(f.get("tbr") or f.get("vbr") or 0.0)
+        return (codec_score, res, tbr)
+
+    best = max(candidates, key=_rank)
+    stream_url = str(best["url"])
+    try:
+        validate_public_url(stream_url)
+    except ValueError:
+        return None
+
+    headers: dict[str, str] = {}
+    raw_headers = best.get("http_headers") or primary.get("http_headers") or {}
+    if isinstance(raw_headers, dict):
+        for k, v in raw_headers.items():
+            if isinstance(k, str) and isinstance(v, str):
+                headers[k] = v
+
+    if best.get("cookies"):
+        headers["Cookie"] = str(best["cookies"])
+
+    host = (urlparse(stream_url).hostname or "").lower()
+    needs_cookies = "cookie" in {k.lower() for k in headers.keys()}
+    can_redirect = (not needs_cookies) and any(
+        host == suffix or host.endswith("." + suffix) for suffix in DIRECT_REDIRECT_CDN_HOSTS
+    )
+
+    title = primary.get("title") or data.get("title") or "viddrop"
+    platform = _friendly_platform(
+        primary.get("extractor_key") or data.get("extractor_key") or "",
+        primary.get("extractor") or data.get("extractor") or "",
+    )
+    return FastStreamResult(
+        stream_url=stream_url,
+        headers=headers,
+        filename=sanitize_filename(title, "mp4"),
+        platform=platform,
+        content_type="video/mp4",
+        can_redirect=can_redirect,
+    )
+
+
 def _video_format_selector(quality: str) -> str:
-    """Build yt-dlp format selector prioritizing iOS-native H.264/HEVC + AAC MP4."""
+    """Prioritize pre-muxed or native H.264/AAC MP4 to avoid slow CPU re-encoding."""
     if quality.isdigit():
         h = int(quality)
-        # Note: support vertical videos (TikTok/Reels 1080x1920) cleanly by checking min side or height
         return (
+            f"b[height<={h}][ext=mp4][vcodec^=avc1]/"
             f"bv*[height<={h}][vcodec^=avc1]+ba[ext=m4a]/"
             f"bv*[height<={h}][vcodec^=hvc1]+ba[ext=m4a]/"
             f"b[height<={h}][ext=mp4]/"
@@ -458,6 +696,7 @@ def _video_format_selector(quality: str) -> str:
         )
     return (
         "bv*[vcodec^=avc1]+ba[ext=m4a]/"
+        "b[ext=mp4][vcodec^=avc1]/"
         "bv*[vcodec^=hvc1]+ba[ext=m4a]/"
         "b[ext=mp4]/"
         "bv*+ba/best"
@@ -538,21 +777,21 @@ async def ensure_ios_compatible_mp4(filepath: Path, job: DownloadJob | None = No
 
     if video_copyable:
         if job:
-            job.status_text = "iPhone için hızlı paketleniyor (remux)..."
+            job.status_text = "iPhone için hızlı paketleniyor..."
         cmd.extend(["-c:v", "copy"])
         if vcodec == "hevc":
             cmd.extend(["-tag:v", "hvc1"])
     else:
         if job:
-            job.status_text = "iPhone Galeri uyumu için H.264'e dönüştürülüyor..."
+            job.status_text = "iPhone Galeri uyumu için dönüştürülüyor..."
         cmd.extend(
             [
                 "-c:v",
                 "libx264",
                 "-preset",
-                "veryfast",
+                "ultrafast",
                 "-crf",
-                "23",
+                "24",
                 "-threads",
                 "2",
                 "-pix_fmt",
@@ -575,7 +814,7 @@ async def ensure_ios_compatible_mp4(filepath: Path, job: DownloadJob | None = No
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    _, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
+    await asyncio.wait_for(proc.communicate(), timeout=300)
     if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0:
         try:
             filepath.unlink()
@@ -583,14 +822,221 @@ async def ensure_ios_compatible_mp4(filepath: Path, job: DownloadJob | None = No
             pass
         return out_path
 
-    # If ffmpeg conversion failed for any reason, keep original playable file
     if out_path.exists():
         out_path.unlink(missing_ok=True)
     return filepath
 
 
+def _metadata_confirms_ios_mp4(meta: dict[str, Any] | None, media_file: Path) -> bool:
+    """Skip ffmpeg probe if yt-dlp metadata already proves H.264 + AAC inside MP4."""
+    if not meta or media_file.suffix.lower() != ".mp4":
+        return False
+    vc = str(meta.get("vcodec") or "").lower()
+    ac = str(meta.get("acodec") or "").lower()
+    v_ok = vc.startswith(("avc1", "h264"))
+    a_ok = ac in ("none", "") or ac.startswith(("mp4a", "aac"))
+    return v_ok and a_ok
+
+
+async def _run_inprocess_download(
+    job: DownloadJob, url: str, out_template: str
+) -> dict[str, Any] | None:
+    """Execute download using warm in-process yt_dlp (saves 6-10s startup on 0.1 CPU)."""
+
+    def _progress_hook(d: dict[str, Any]) -> None:
+        st = d.get("status")
+        if st == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            downloaded = d.get("downloaded_bytes") or 0
+            if total > 0:
+                pct = (downloaded / total) * 100.0
+                job.progress = max(job.progress, min(92.0, pct * 0.92))
+            spd = d.get("speed")
+            eta = d.get("eta")
+            job.speed = f"{format_bytes(spd)}/s" if spd else ""
+            job.eta = f"{int(eta)} sn" if isinstance(eta, (int, float)) and eta >= 0 else ""
+            job.status = "downloading"
+            job.status_text = "Video indiriliyor..." if job.mode == "video" else "Ses indiriliyor..."
+        elif st == "finished":
+            job.status = "processing"
+            job.progress = max(job.progress, 93.0)
+            job.speed = ""
+            job.eta = ""
+            job.status_text = "Dosya hazırlanıyor..."
+
+    def _run() -> dict[str, Any] | None:
+        import yt_dlp  # type: ignore
+
+        extra: dict[str, Any] = {
+            "outtmpl": out_template,
+            "progress_hooks": [_progress_hook],
+            "format_sort": ["vcodec:h264", "ext:mp4:m4a", "acodec:aac"],
+        }
+
+        if job.item_index and job.item_index > 0:
+            extra["playlist_items"] = str(job.item_index)
+        else:
+            extra["noplaylist"] = True
+
+        if job.mode == "audio":
+            audio_fmt = "mp3" if job.quality == "mp3" else "m4a"
+            extra["format"] = "bestaudio/best"
+            extra["postprocessors"] = [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": audio_fmt,
+                    "preferredquality": "0",
+                },
+                {"key": "FFmpegMetadata"},
+            ]
+        else:
+            extra["format"] = _video_format_selector(job.quality)
+            extra["merge_output_format"] = "mp4"
+            extra["postprocessor_args"] = {"merger+ffmpeg": ["-movflags", "+faststart"]}
+
+        opts = _build_inprocess_ydl_opts(url, extra)
+        logger: _QuietYtdlpLogger = opts.pop("_viddrop_logger")
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                if isinstance(info, dict):
+                    if info.get("_type") == "playlist" and info.get("entries"):
+                        entries = [e for e in info["entries"] if isinstance(e, dict)]
+                        if entries:
+                            return entries[0]
+                    return info
+                return None
+        except Exception as exc:
+            err_text = "\n".join(logger.errors) or str(exc)
+            raise RuntimeError(_humanize_ytdlp_error(err_text)) from exc
+
+    return await asyncio.to_thread(_run)
+
+
+async def _run_subprocess_download(
+    job: DownloadJob, url: str, out_template: str
+) -> dict[str, Any] | None:
+    """Fallback subprocess path used only after a live pip upgrade of yt-dlp."""
+    cmd = build_base_ytdlp_cmd(url) + [
+        "--newline",
+        "--no-part",
+        "--socket-timeout",
+        "20",
+        "--retries",
+        "3",
+        "--fragment-retries",
+        "4",
+        "-S",
+        "vcodec:h264,ext:mp4:m4a,acodec:aac",
+        "--progress-template",
+        "download:VIDDROP_PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+        "--print",
+        "after_move:VIDDROP_META|%(title)s|%(extractor_key)s|%(vcodec)s|%(acodec)s",
+        "-o",
+        out_template,
+    ]
+
+    if job.item_index and job.item_index > 0:
+        cmd.extend(["--playlist-items", str(job.item_index)])
+    else:
+        cmd.append("--no-playlist")
+
+    if job.mode == "audio":
+        audio_fmt = "mp3" if job.quality == "mp3" else "m4a"
+        cmd.extend(
+            [
+                "-f",
+                "bestaudio/best",
+                "-x",
+                "--audio-format",
+                audio_fmt,
+                "--audio-quality",
+                "0",
+                "--add-metadata",
+            ]
+        )
+    else:
+        cmd.extend(
+            [
+                "-f",
+                _video_format_selector(job.quality),
+                "--merge-output-format",
+                "mp4",
+                "--postprocessor-args",
+                "Merger+ffmpeg:-movflags +faststart",
+            ]
+        )
+
+    cmd.append(url)
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    stderr_chunks: list[str] = []
+
+    async def _read_stderr() -> None:
+        assert proc.stderr is not None
+        while True:
+            line = await proc.stderr.readline()
+            if not line:
+                break
+            stderr_chunks.append(line.decode("utf-8", errors="replace"))
+
+    stderr_task = asyncio.create_task(_read_stderr())
+    meta: dict[str, Any] = {}
+
+    assert proc.stdout is not None
+    while True:
+        raw_line = await proc.stdout.readline()
+        if not raw_line:
+            break
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if line.startswith("VIDDROP_PROG|"):
+            parts = line.split("|")
+            if len(parts) >= 4:
+                pct_str = parts[1].strip().rstrip("%").strip()
+                try:
+                    pct = float(pct_str)
+                    job.progress = max(job.progress, min(92.0, pct * 0.92))
+                except ValueError:
+                    pass
+                spd = parts[2].strip()
+                eta = parts[3].strip()
+                job.speed = "" if spd in ("N/A", "Unknown B/s", "") else spd
+                job.eta = "" if eta in ("N/A", "Unknown", "") else eta
+                job.status = "downloading"
+                job.status_text = "Video indiriliyor..." if job.mode == "video" else "Ses indiriliyor..."
+        elif line.startswith("VIDDROP_META|"):
+            parts = line.split("|", 4)
+            if len(parts) == 5:
+                meta = {
+                    "title": parts[1],
+                    "extractor_key": parts[2],
+                    "vcodec": parts[3],
+                    "acodec": parts[4],
+                }
+        elif any(
+            marker in line
+            for marker in ("[Merger]", "[VideoRemuxer]", "[ExtractAudio]", "[Fixup")
+        ):
+            job.status = "processing"
+            job.progress = max(job.progress, 93.0)
+            job.speed = ""
+            job.eta = ""
+            job.status_text = "Dosya birleştiriliyor..."
+
+    await stderr_task
+    rc = await proc.wait()
+    if rc != 0:
+        raise RuntimeError(_humanize_ytdlp_error("".join(stderr_chunks)))
+    return meta or None
+
+
 async def execute_download_job(job: DownloadJob) -> DownloadJob:
-    """Run yt-dlp download and post-process for iPhone compatibility."""
+    """Run fast yt-dlp download and guarantee iPhone compatibility."""
     job_dir = DOWNLOADS_DIR / job.job_id
     job_dir.mkdir(parents=True, exist_ok=True)
 
@@ -603,130 +1049,18 @@ async def execute_download_job(job: DownloadJob) -> DownloadJob:
             url = extract_url(job.url)
             out_template = str(job_dir / "media.%(ext)s")
 
-            cmd = build_base_ytdlp_cmd() + [
-                "--newline",
-                "--no-part",
-                "--socket-timeout",
-                "25",
-                "--retries",
-                "3",
-                "--fragment-retries",
-                "5",
-                "--write-info-json",
-                "--progress-template",
-                "download:VIDDROP_PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
-                "-o",
-                out_template,
-            ]
-
-            if job.item_index and job.item_index > 0:
-                cmd.extend(["--playlist-items", str(job.item_index)])
+            if not was_upgraded_at_runtime():
+                meta = await _run_inprocess_download(job, url, out_template)
             else:
-                cmd.append("--no-playlist")
+                meta = await _run_subprocess_download(job, url, out_template)
 
-            if job.mode == "audio":
-                audio_fmt = "mp3" if job.quality == "mp3" else "m4a"
-                cmd.extend(
-                    [
-                        "-f",
-                        "bestaudio/best",
-                        "-x",
-                        "--audio-format",
-                        audio_fmt,
-                        "--audio-quality",
-                        "0",
-                        "--add-metadata",
-                    ]
-                )
-            else:
-                cmd.extend(
-                    [
-                        "-f",
-                        _video_format_selector(job.quality),
-                        "--merge-output-format",
-                        "mp4",
-                        "--remux-video",
-                        "mp4",
-                        "--postprocessor-args",
-                        "Merger+ffmpeg:-movflags +faststart",
-                    ]
+            if meta:
+                job.title = meta.get("title") or job.title or "video"
+                job.platform = _friendly_platform(
+                    meta.get("extractor_key", ""),
+                    meta.get("extractor", ""),
                 )
 
-            cmd.append(url)
-
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-
-            stderr_chunks: list[str] = []
-
-            async def _read_stderr() -> None:
-                assert proc.stderr is not None
-                while True:
-                    line = await proc.stderr.readline()
-                    if not line:
-                        break
-                    stderr_chunks.append(line.decode("utf-8", errors="replace"))
-
-            stderr_task = asyncio.create_task(_read_stderr())
-
-            assert proc.stdout is not None
-            while True:
-                raw_line = await proc.stdout.readline()
-                if not raw_line:
-                    break
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if line.startswith("VIDDROP_PROG|"):
-                    parts = line.split("|")
-                    if len(parts) >= 4:
-                        pct_str = parts[1].strip().rstrip("%").strip()
-                        try:
-                            pct = float(pct_str)
-                            # Keep headroom up to 92% for post-processing
-                            job.progress = max(job.progress, min(92.0, pct * 0.92))
-                        except ValueError:
-                            pass
-                        spd = parts[2].strip()
-                        eta = parts[3].strip()
-                        job.speed = "" if spd in ("N/A", "Unknown B/s", "") else spd
-                        job.eta = "" if eta in ("N/A", "Unknown", "") else eta
-                        job.status = "downloading"
-                        job.status_text = "Video indiriliyor..." if job.mode == "video" else "Ses indiriliyor..."
-                elif any(
-                    marker in line
-                    for marker in ("[Merger]", "[VideoRemuxer]", "[ExtractAudio]", "[Fixup")
-                ):
-                    job.status = "processing"
-                    job.progress = max(job.progress, 93.0)
-                    job.speed = ""
-                    job.eta = ""
-                    job.status_text = "Dosya birleştiriliyor..."
-
-            await stderr_task
-            rc = await proc.wait()
-
-            if rc != 0:
-                err_msg = _humanize_ytdlp_error("".join(stderr_chunks))
-                raise RuntimeError(err_msg)
-
-            # Read title & platform from info json if generated
-            info_files = list(job_dir.glob("*.info.json"))
-            if info_files:
-                try:
-                    meta = json.loads(info_files[0].read_text(encoding="utf-8", errors="replace"))
-                    job.title = meta.get("title") or job.title or "video"
-                    job.platform = _friendly_platform(
-                        meta.get("extractor_key", ""),
-                        meta.get("extractor", ""),
-                    )
-                except Exception:
-                    pass
-                for inf in info_files:
-                    inf.unlink(missing_ok=True)
-
-            # Locate resulting media file
             candidates = [
                 p
                 for p in job_dir.iterdir()
@@ -739,10 +1073,11 @@ async def execute_download_job(job: DownloadJob) -> DownloadJob:
             media_file = max(candidates, key=lambda p: p.stat().st_size)
 
             if job.mode == "video" and job.ios_compat:
-                job.status = "processing"
-                job.progress = 96.0
-                job.status_text = "iPhone Galeri uyumu kontrol ediliyor..."
-                media_file = await ensure_ios_compatible_mp4(media_file, job=job)
+                if not _metadata_confirms_ios_mp4(meta, media_file):
+                    job.status = "processing"
+                    job.progress = 96.0
+                    job.status_text = "iPhone Galeri uyumu kontrol ediliyor..."
+                    media_file = await ensure_ios_compatible_mp4(media_file, job=job)
 
             ext = media_file.suffix.lstrip(".").lower() or ("m4a" if job.mode == "audio" else "mp4")
             content_types = {
@@ -812,7 +1147,6 @@ def cleanup_expired_jobs() -> int:
             JOBS.pop(job_id, None)
             removed += 1
 
-    # Also clean orphan folders left over after restart
     if DOWNLOADS_DIR.exists():
         for child in DOWNLOADS_DIR.iterdir():
             if child.is_dir() and child.name not in JOBS:

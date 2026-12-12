@@ -1,4 +1,4 @@
-"""VidDrop FastAPI server — iPhone PWA & iOS Shortcut video downloader."""
+"""VidDrop FastAPI server — fast iPhone PWA & iOS Shortcut video downloader."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 import httpx
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
@@ -40,7 +40,9 @@ from app.downloader import (
     execute_download_job,
     extract_url,
     inspect_url,
+    resolve_fast_shortcut_stream,
     validate_public_url,
+    warmup_ytdlp,
 )
 from app.updater import get_last_update_info, get_ytdlp_version, update_ytdlp
 
@@ -57,7 +59,6 @@ async def _cleanup_loop() -> None:
 async def _auto_update_loop() -> None:
     if AUTO_UPDATE_HOURS <= 0:
         return
-    # Delay initial check so cold starts stay fast
     await asyncio.sleep(90)
     interval_sec = max(3600.0, AUTO_UPDATE_HOURS * 3600.0)
     while True:
@@ -79,15 +80,22 @@ async def _auto_update_loop() -> None:
         await asyncio.sleep(3600)
 
 
+async def _warmup_bg() -> None:
+    await asyncio.to_thread(warmup_ytdlp)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     bootstrap_env_cookies()
     cleanup_expired_jobs()
+    # Warm up yt_dlp module right after boot so first request has zero import lag
+    warmup_task = asyncio.create_task(_warmup_bg())
     cleanup_task = asyncio.create_task(_cleanup_loop())
     update_task = asyncio.create_task(_auto_update_loop())
     try:
         yield
     finally:
+        warmup_task.cancel()
         cleanup_task.cancel()
         update_task.cancel()
 
@@ -95,7 +103,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="VidDrop",
     description="iPhone PWA & iOS Shortcut Video İndirici (yt-dlp + ffmpeg)",
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -140,7 +148,7 @@ class AuthCheckRequest(BaseModel):
     key: str = ""
 
 
-@app.get("/api/health")
+@app.api_route("/api/health", methods=["GET", "HEAD"])
 async def health() -> dict[str, Any]:
     return {
         "status": "ok",
@@ -302,9 +310,14 @@ async def api_shortcut_download(
     quality: str = Query(default="1080"),
     mode: str = Query(default="video"),
     ios_compat: bool = Query(default=True),
-) -> FileResponse:
-    """One-shot endpoint designed for Apple Shortcuts (Share Sheet -> Save to Photos)."""
-    raw_url = url or ""
+) -> Response:
+    """Fast one-shot endpoint for Apple Shortcuts (Share Sheet -> Save to Photos).
+
+    Uses direct 303 CDN redirect or zero-disk streaming whenever a ready iOS-compatible
+    progressive MP4 exists (e.g. X, TikTok, Instagram), falling back to warm in-process
+    yt-dlp + ffmpeg merge for DASH/HLS streams.
+    """
+    raw_url: Any = url or ""
     req_quality = quality
     req_mode = mode
     req_ios = ios_compat
@@ -315,16 +328,18 @@ async def api_shortcut_download(
             try:
                 payload = await request.json()
                 if isinstance(payload, dict):
-                    raw_url = str(payload.get("url") or raw_url)
+                    raw_url = payload.get("url") or payload.get("text") or raw_url
                     req_quality = str(payload.get("quality") or req_quality)
                     req_mode = str(payload.get("mode") or req_mode)
                     if "ios_compat" in payload:
                         req_ios = bool(payload["ios_compat"])
+                elif isinstance(payload, (str, list)):
+                    raw_url = payload
             except Exception:
                 pass
         elif "application/x-www-form-urlencoded" in ctype or "multipart/form-data" in ctype:
             form = await request.form()
-            raw_url = str(form.get("url") or raw_url)
+            raw_url = form.get("url") or raw_url
             req_quality = str(form.get("quality") or req_quality)
             req_mode = str(form.get("mode") or req_mode)
         else:
@@ -337,6 +352,51 @@ async def api_shortcut_download(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    # FAST PATH: Try direct CDN redirect or zero-disk streaming for progressive MP4
+    fast = await resolve_fast_shortcut_stream(clean_url, quality=req_quality, mode=req_mode)
+    if fast:
+        if fast.can_redirect:
+            # 303 See Other switches POST -> GET and lets iPhone download directly from edge CDN
+            return RedirectResponse(url=fast.stream_url, status_code=303)
+
+        # Zero-disk live streaming proxy (sends first byte immediately — prevents Shortcuts timeout!)
+        client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=15.0, read=120.0, write=120.0, pool=15.0),
+            follow_redirects=True,
+            max_redirects=5,
+        )
+        try:
+            req = client.build_request("GET", fast.stream_url, headers=fast.headers)
+            upstream = await client.send(req, stream=True)
+            if upstream.status_code == 200:
+                resp_headers = {
+                    "Content-Disposition": _content_disposition_header(fast.filename, inline=False),
+                    "X-VidDrop-Platform": quote(fast.platform or "", safe=""),
+                    "X-VidDrop-FastPath": "stream",
+                }
+                clen = upstream.headers.get("content-length")
+                if clen and clen.isdigit():
+                    resp_headers["Content-Length"] = clen
+
+                async def _iter_stream():
+                    try:
+                        async for chunk in upstream.aiter_bytes(chunk_size=131072):
+                            yield chunk
+                    finally:
+                        await upstream.aclose()
+                        await client.aclose()
+
+                return StreamingResponse(
+                    _iter_stream(),
+                    media_type=fast.content_type,
+                    headers=resp_headers,
+                )
+            await upstream.aclose()
+            await client.aclose()
+        except Exception:
+            await client.aclose()
+
+    # FULL MERGE PATH (DASH / HLS / YouTube / Audio extraction)
     job = create_job(
         url=clean_url,
         mode=req_mode,
@@ -449,7 +509,7 @@ async def service_worker() -> FileResponse:
     )
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 async def index() -> FileResponse:
     return FileResponse(
         path=str(STATIC_DIR / "index.html"),

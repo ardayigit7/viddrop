@@ -1,4 +1,4 @@
-"""Self-updating engine for yt-dlp so platform extractors stay up to date."""
+"""Self-updating engine for yt-dlp with fast in-process version lookup."""
 
 from __future__ import annotations
 
@@ -12,6 +12,13 @@ from typing import Any
 from app.config import STATE_FILE
 
 _update_lock = asyncio.Lock()
+_upgraded_at_runtime: bool = False
+_cached_version: str | None = None
+
+
+def was_upgraded_at_runtime() -> bool:
+    """Return True if yt-dlp was pip-upgraded after this process started."""
+    return _upgraded_at_runtime
 
 
 def _read_state() -> dict[str, Any]:
@@ -30,8 +37,22 @@ def _write_state(data: dict[str, Any]) -> None:
         pass
 
 
-async def get_ytdlp_version() -> str:
-    """Query the installed yt-dlp version via subprocess so updates show immediately."""
+async def get_ytdlp_version(force_refresh: bool = False) -> str:
+    """Fast version lookup (0ms via imported module unless runtime-upgraded)."""
+    global _cached_version
+    if _cached_version and not force_refresh and not _upgraded_at_runtime:
+        return _cached_version
+
+    if not _upgraded_at_runtime:
+        try:
+            import yt_dlp.version  # type: ignore
+
+            _cached_version = str(yt_dlp.version.__version__).strip()
+            if _cached_version:
+                return _cached_version
+        except Exception:
+            pass
+
     try:
         proc = await asyncio.create_subprocess_exec(
             sys.executable,
@@ -43,7 +64,10 @@ async def get_ytdlp_version() -> str:
         )
         stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
         version = stdout.decode("utf-8", errors="replace").strip()
-        return version or "unknown"
+        if version:
+            _cached_version = version
+            return version
+        return "unknown"
     except Exception:
         return "not-installed"
 
@@ -59,7 +83,9 @@ def get_last_update_info() -> dict[str, Any]:
 
 
 async def update_ytdlp(nightly: bool = False) -> dict[str, Any]:
-    """Upgrade yt-dlp (and yt-dlp-ejs / default extras) via pip without restarting."""
+    """Upgrade yt-dlp (and default/curl-cffi extras) via pip without restarting."""
+    global _upgraded_at_runtime, _cached_version
+
     if _update_lock.locked():
         return {
             "ok": False,
@@ -93,7 +119,10 @@ async def update_ytdlp(nightly: bool = False) -> dict[str, Any]:
             out_text = stdout.decode("utf-8", errors="replace").strip()
             err_text = stderr.decode("utf-8", errors="replace").strip()
 
-            new_version = await get_ytdlp_version()
+            if proc.returncode == 0:
+                _upgraded_at_runtime = True
+                _cached_version = None
+            new_version = await get_ytdlp_version(force_refresh=True)
             now_iso = datetime.now(timezone.utc).isoformat()
             changed = new_version != old_version and proc.returncode == 0
 
