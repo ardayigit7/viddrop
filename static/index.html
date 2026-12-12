@@ -1,0 +1,465 @@
+<!doctype html>
+<html lang="tr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#090B10" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="VidDrop" />
+    <title>VidDrop — iPhone Video İndirici</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png" />
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body>
+    <div class="ambient-glow" aria-hidden="true"></div>
+
+    <!-- Auth Gate Modal (only shown when server ACCESS_KEY is configured) -->
+    <div id="auth-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <div class="modal-icon">🔐</div>
+        <h2>Erişim Anahtarı</h2>
+        <p class="muted">
+          Bu sunucu şifre korumalı. Kendi belirlediğin <code>ACCESS_KEY</code> anahtarını gir.
+        </p>
+        <input
+          id="auth-key-input"
+          type="password"
+          class="text-input"
+          placeholder="Erişim anahtarını gir..."
+          autocomplete="current-password"
+        />
+        <p id="auth-error" class="error-inline hidden"></p>
+        <button id="auth-submit-btn" class="btn btn-primary btn-full">Giriş Yap</button>
+      </div>
+    </div>
+
+    <!-- Toast Notification -->
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <div class="app-shell">
+      <!-- Top Bar -->
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 4v11" />
+              <path d="M7.5 11.5 12 16l4.5-4.5" />
+              <path d="M5 19.5h14" />
+            </svg>
+          </div>
+          <div>
+            <h1>VidDrop</h1>
+            <span class="subtitle">iPhone Video İndirici</span>
+          </div>
+        </div>
+        <button id="engine-pill" class="status-pill" type="button" title="Motor durumu">
+          <span class="status-dot"></span>
+          <span id="engine-version">Bağlanıyor...</span>
+        </button>
+      </header>
+
+      <!-- Main Views -->
+      <main class="main-content">
+        <!-- TAB 1: DOWNLOAD -->
+        <section id="tab-download" class="tab-panel active">
+          <!-- URL Input Card -->
+          <div class="card hero-card">
+            <label for="url-input" class="field-label">Video Bağlantısı</label>
+            <div class="input-wrap">
+              <input
+                id="url-input"
+                type="url"
+                inputmode="url"
+                class="text-input url-input"
+                placeholder="YouTube, Instagram, TikTok, X linki..."
+                autocomplete="off"
+                autocorrect="off"
+                spellcheck="false"
+              />
+              <button id="clear-url-btn" class="icon-clear hidden" type="button" aria-label="Temizle">
+                ×
+              </button>
+            </div>
+            <div class="action-row">
+              <button id="paste-btn" class="btn btn-secondary" type="button">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="9" y="9" width="11" height="13" rx="2"></rect>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                </svg>
+                Yapıştır
+              </button>
+              <button id="inspect-btn" class="btn btn-primary" type="button">
+                <span class="btn-label">Önizle &amp; Kalite Seç</span>
+              </button>
+            </div>
+            <div class="platform-strip">
+              <span>YouTube</span>
+              <span>Instagram</span>
+              <span>TikTok</span>
+              <span>X</span>
+              <span>Reddit</span>
+              <span>1000+ site</span>
+            </div>
+          </div>
+
+          <!-- Error Banner -->
+          <div id="download-error" class="alert-card alert-error hidden">
+            <div class="alert-body" id="download-error-text"></div>
+            <button id="error-open-cookies" class="btn btn-ghost btn-sm hidden" type="button">
+              Cookie Ekle
+            </button>
+          </div>
+
+          <!-- Inspect Loading Skeleton -->
+          <div id="inspect-loading" class="card hidden">
+            <div class="skeleton-box"></div>
+            <div class="skeleton-line w-80"></div>
+            <div class="skeleton-line w-45"></div>
+            <p class="loading-caption">Bağlantı çözülüyor ve formatlar taranıyor...</p>
+          </div>
+
+          <!-- Video Preview & Quality Picker Card -->
+          <div id="preview-card" class="card preview-card hidden">
+            <div class="thumb-wrap">
+              <img id="preview-thumb" alt="Video kapağı" loading="eager" />
+              <span id="preview-platform" class="badge badge-platform"></span>
+              <span id="preview-duration" class="badge badge-duration hidden"></span>
+            </div>
+
+            <div class="preview-meta">
+              <h2 id="preview-title"></h2>
+              <p id="preview-uploader" class="muted"></p>
+            </div>
+
+            <!-- Multi-item carousel selector (Instagram / X multi-video) -->
+            <div id="carousel-section" class="sub-section hidden">
+              <div class="sub-label">Gönderideki Videolar</div>
+              <div id="carousel-chips" class="chip-scroll"></div>
+            </div>
+
+            <!-- Video vs Audio Segmented Control -->
+            <div class="segmented" role="tablist">
+              <button class="seg-btn active" data-mode="video" type="button">🎬 Video (MP4)</button>
+              <button class="seg-btn" data-mode="audio" type="button">🎵 Sadece Ses</button>
+            </div>
+
+            <!-- Quality Chips -->
+            <div id="quality-grid" class="quality-grid"></div>
+
+            <!-- Start Download Button -->
+            <button id="start-download-btn" class="btn btn-primary btn-full btn-lg" type="button">
+              <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 4v11" />
+                <path d="M7.5 11.5 12 16l4.5-4.5" />
+                <path d="M5 19.5h14" />
+              </svg>
+              <span>İndir ve Telefona Hazırla</span>
+            </button>
+          </div>
+
+          <!-- Active Job Progress & Save Card -->
+          <div id="progress-card" class="card progress-card hidden">
+            <div class="progress-head">
+              <strong id="progress-status">Hazırlanıyor...</strong>
+              <span id="progress-pct" class="pct-pill">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="progress-bar" class="progress-fill" style="width: 0%"></div>
+            </div>
+            <div id="progress-stats" class="progress-meta muted"></div>
+
+            <!-- Ready State Actions -->
+            <div id="ready-actions" class="ready-box hidden">
+              <div class="ready-file-info">
+                <div class="ready-badge">✓ iPhone için hazır</div>
+                <div id="ready-filename" class="ready-name"></div>
+                <div id="ready-filesize" class="muted small"></div>
+              </div>
+
+              <div class="ready-buttons">
+                <button id="share-save-btn" class="btn btn-success btn-full btn-lg" type="button">
+                  📱 Galeriye Kaydet / Paylaş
+                </button>
+                <a id="direct-download-link" class="btn btn-secondary btn-full" href="#" download>
+                  ⬇️ Dosyalara İndir
+                </a>
+                <button id="inline-preview-btn" class="btn btn-ghost btn-full btn-sm" type="button">
+                  ▶ Uygulama İçinde Önizle
+                </button>
+              </div>
+
+              <div id="inline-player-wrap" class="inline-player hidden"></div>
+              <p class="hint-text">
+                iPhone ipucu: <strong>Galeriye Kaydet / Paylaş</strong> açılınca menüden
+                <strong>Videoyu Kaydet</strong>'e dokun, direkt Fotoğraflar'a iner.
+              </p>
+            </div>
+          </div>
+
+          <!-- Local History -->
+          <div id="history-section" class="card hidden">
+            <div class="card-header-row">
+              <h3>Son İndirilenler</h3>
+              <button id="clear-history-btn" class="btn-link" type="button">Temizle</button>
+            </div>
+            <div id="history-list" class="history-list"></div>
+          </div>
+        </section>
+
+        <!-- TAB 2: iOS SHORTCUT GUIDE -->
+        <section id="tab-shortcut" class="tab-panel">
+          <div class="card">
+            <div class="hero-badge">iPhone Süper Güç</div>
+            <h2>Paylaş Menüsünden Tek Tıkla Galeri'ye</h2>
+            <p class="muted">
+              Apple <strong>Kestirmeler (Shortcuts)</strong> uygulamasına 1 dakikada bu kestirmeyi ekle.
+              Instagram, TikTok, YouTube veya X'te <strong>Paylaş → VidDrop</strong> dediğinde video
+              otomatik olarak iPhone Fotoğraflar'a kaydedilir.
+            </p>
+
+            <div class="sub-section">
+              <label class="sub-label" for="shortcut-quality">Kestirme Varsayılan Kalitesi</label>
+              <select id="shortcut-quality" class="select-input">
+                <option value="1080" selected>1080p Full HD (Hızlı &amp; Net — Önerilen)</option>
+                <option value="best">En İyi Kalite (4K dahil)</option>
+                <option value="720">720p HD (Daha küçük boyut)</option>
+                <option value="m4a">Sadece Ses (M4A)</option>
+              </select>
+            </div>
+
+            <div class="copy-block">
+              <div class="copy-block-head">
+                <span>1. API Endpoint URL</span>
+                <button class="btn-copy" data-copy-target="shortcut-endpoint" type="button">Kopyala</button>
+              </div>
+              <code id="shortcut-endpoint" class="code-line"></code>
+            </div>
+
+            <div class="copy-block">
+              <div class="copy-block-head">
+                <span>2. İstek Gövdesi (JSON Alanları)</span>
+                <button class="btn-copy" data-copy-target="shortcut-json" type="button">Kopyala</button>
+              </div>
+              <pre id="shortcut-json" class="code-pre"></pre>
+            </div>
+
+            <div id="shortcut-auth-note" class="copy-block hidden">
+              <div class="copy-block-head">
+                <span>3. Başlık (Header) — Şifre Korumalı</span>
+                <button class="btn-copy" data-copy-target="shortcut-header-val" type="button">Kopyala</button>
+              </div>
+              <div class="small muted">Header Adı: <code>X-Access-Key</code></div>
+              <code id="shortcut-header-val" class="code-line"></code>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Adım Adım Kestirme Kurulumu</h3>
+            <ol class="steps-list">
+              <li>
+                iPhone'da <strong>Kestirmeler (Shortcuts)</strong> uygulamasını aç ve sağ üstten
+                <strong>+</strong> ile yeni kestirme oluştur, adını <strong>VidDrop</strong> yap.
+              </li>
+              <li>
+                Üstteki kestirme bilgisine <strong>(i)</strong> dokun ve
+                <strong>Paylaşma Sayfasında Göster</strong>'i aç. Tür olarak
+                <em>URL'ler</em> ve <em>Metin</em> seçili olsun.
+              </li>
+              <li>
+                <strong>İşlem Ekle → "URL'nin İçeriğini Al" (Get Contents of URL)</strong> ekle:
+                <ul>
+                  <li><strong>URL:</strong> Yukarıdaki Endpoint URL'yi yapıştır.</li>
+                  <li><strong>Yöntem:</strong> <code>POST</code></li>
+                  <li><strong>İstek Gövdesi:</strong> <code>JSON</code> seç ve şu alanları ekle:
+                    <ul>
+                      <li><code>url</code> (Metin) → <em>Kestirme Girişi (Shortcut Input)</em></li>
+                      <li><code>quality</code> (Metin) → <code id="step-quality-val">1080</code></li>
+                      <li><code>mode</code> (Metin) → <code id="step-mode-val">video</code></li>
+                    </ul>
+                  </li>
+                  <li>Eğer sunucuda <code>ACCESS_KEY</code> varsa <strong>Başlıklar</strong> kısmına <code>X-Access-Key</code> ekle.</li>
+                </ul>
+              </li>
+              <li>
+                Son işlem olarak <strong>"Fotoğraf Albümüne Kaydet" (Save to Photo Album)</strong> ekle
+                (girdi otomatik olarak <em>URL'nin İçeriği</em> olur).
+                <em>Ses modu kullanıyorsan yerine "Dosyayı Kaydet" ekle.</em>
+              </li>
+              <li>
+                İsteğe bağlı: En sona <strong>"Bildirim Göster"</strong> ekleyip
+                <em>"Video Galeriye Kaydedildi!"</em> yaz.
+              </li>
+            </ol>
+          </div>
+
+          <div class="card">
+            <h3>Ana Ekrana Uygulama Gibi Ekle (PWA)</h3>
+            <p class="muted">
+              Safari'de alt ortadaki <strong>Paylaş</strong> simgesine dokun →
+              <strong>Ana Ekrana Ekle</strong> de. VidDrop artık iPhone'da normal bir uygulama ikonu
+              gibi tam ekran açılır!
+            </p>
+          </div>
+        </section>
+
+        <!-- TAB 3: SETTINGS -->
+        <section id="tab-settings" class="tab-panel">
+          <!-- Engine & Auto-Update -->
+          <div class="card">
+            <div class="card-header-row">
+              <h3>İndirme Motoru (yt-dlp)</h3>
+              <button id="refresh-system-btn" class="btn-link" type="button">Yenile</button>
+            </div>
+            <div class="stat-grid">
+              <div class="stat-item">
+                <span class="stat-label">yt-dlp Sürümü</span>
+                <strong id="sys-ytdlp">—</strong>
+              </div>
+              <div class="stat-item">
+                <span class="stat-label">FFmpeg</span>
+                <strong id="sys-ffmpeg">—</strong>
+              </div>
+              <div class="stat-item">
+                <span class="stat-label">JS Motoru (YouTube)</span>
+                <strong id="sys-js">—</strong>
+              </div>
+              <div class="stat-item">
+                <span class="stat-label">Otomatik Güncelleme</span>
+                <strong id="sys-autoupdate">—</strong>
+              </div>
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <strong>Nightly Kanalı</strong>
+                <div class="muted small">Platformlar yeni değiştiyse en taze geliştirici sürümünü çek</div>
+              </div>
+              <label class="switch">
+                <input id="nightly-toggle" type="checkbox" />
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <button id="update-ytdlp-btn" class="btn btn-primary btn-full" type="button">
+              🔄 yt-dlp'yi Şimdi Güncelle
+            </button>
+            <p id="update-result" class="status-msg hidden"></p>
+          </div>
+
+          <!-- iOS Compatibility -->
+          <div class="card">
+            <h3>iPhone Uyumluluğu</h3>
+            <div class="toggle-row">
+              <div>
+                <strong>Galeri Uyumlu MP4 (H.264 / AAC)</strong>
+                <div class="muted small">
+                  VP9/AV1 veya Opus sesli videoları otomatik iPhone Fotoğraflar formatına çevirir.
+                </div>
+              </div>
+              <label class="switch">
+                <input id="ios-compat-toggle" type="checkbox" checked />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Cookie Management -->
+          <div class="card">
+            <div class="card-header-row">
+              <h3>Cookie Yönetimi</h3>
+              <span id="cookie-badge" class="pill-tag">Kontrol ediliyor</span>
+            </div>
+            <p class="muted small">
+              Instagram, X (Twitter) veya bulut sunucuda YouTube bot doğrulaması isteyen videolar için
+              tarayıcıdan dışa aktardığın Netscape <code>cookies.txt</code> içeriğini buraya ekleyebilirsin.
+            </p>
+            <div id="cookie-domains" class="domain-tags hidden"></div>
+
+            <div class="cookie-upload-row">
+              <label class="btn btn-secondary btn-sm file-btn">
+                📁 cookies.txt Seç
+                <input id="cookie-file-input" type="file" accept=".txt,text/plain" hidden />
+              </label>
+              <button id="delete-cookies-btn" class="btn btn-danger btn-sm hidden" type="button">
+                Cookie Sil
+              </button>
+            </div>
+
+            <textarea
+              id="cookie-textarea"
+              class="textarea-input"
+              rows="4"
+              placeholder="# Netscape HTTP Cookie File&#10;.youtube.com&#9;TRUE&#9;/&#9;TRUE&#9;..."
+            ></textarea>
+
+            <div class="action-row">
+              <button id="save-cookies-btn" class="btn btn-primary" type="button">Cookie Kaydet</button>
+              <button id="b64-cookies-btn" class="btn btn-secondary" type="button">
+                Bulut Secret (Base64)
+              </button>
+            </div>
+
+            <div id="b64-output-wrap" class="copy-block hidden">
+              <div class="copy-block-head">
+                <span>YTDLP_COOKIES_B64 Değeri (HF / Render Secret)</span>
+                <button class="btn-copy" data-copy-target="b64-output" type="button">Kopyala</button>
+              </div>
+              <code id="b64-output" class="code-line"></code>
+            </div>
+
+            <details class="help-details">
+              <summary>cookies.txt nasıl alınır?</summary>
+              <ol class="small muted">
+                <li>Bilgisayarda Chrome/Edge'de <strong>Get cookies.txt LOCALLY</strong> eklentisini kur.</li>
+                <li>Giriş yaptığın YouTube / Instagram / X sekmelerinde eklentiye tıklayıp <strong>Export</strong> et.</li>
+                <li>İnen <code>.txt</code> dosyasını buradan seçip kaydet. Bulutta kalıcı olması için "Bulut Secret" ile <code>YTDLP_COOKIES_B64</code> ortam değişkenine yapıştır.</li>
+              </ol>
+            </details>
+          </div>
+
+          <!-- Access Key -->
+          <div class="card">
+            <h3>Erişim Güvenliği</h3>
+            <p id="security-status-text" class="muted small"></p>
+            <button id="reset-key-btn" class="btn btn-ghost btn-sm hidden" type="button">
+              Kayıtlı Anahtarı Değiştir / Çıkış Yap
+            </button>
+          </div>
+        </section>
+      </main>
+
+      <!-- Bottom iOS Tab Bar -->
+      <nav class="tabbar" aria-label="Ana menü">
+        <button class="tab-btn active" data-tab="download" type="button">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v12" />
+            <path d="M7 10l5 5 5-5" />
+            <path d="M4 20h16" />
+          </svg>
+          <span>İndir</span>
+        </button>
+        <button class="tab-btn" data-tab="shortcut" type="button">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" />
+          </svg>
+          <span>Kestirme</span>
+        </button>
+        <button class="tab-btn" data-tab="settings" type="button">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+          <span>Ayarlar</span>
+        </button>
+      </nav>
+    </div>
+
+    <script src="/static/app.js"></script>
+  </body>
+</html>
